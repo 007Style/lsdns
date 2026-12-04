@@ -1,0 +1,369 @@
+#!/bin/sh
+# lsdns — see which processes are doing DNS lookups
+# Usage: lsdns [-h] [-V] [-e] [-w] [-l DUR] [-c NAME] [-p PID] [-n] [-f FILE]
+# Version: 1.0.0
+#
+# From the minds of IBM Bob & Daneyand...
+
+VERSION='1.0.0'
+
+set -eu
+
+# ---------------------------------------------------------------------------
+# usage
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<EOF
+lsdns $VERSION — see which processes are doing DNS lookups
+
+USAGE
+    lsdns [-l DUR] [-c NAME] [-p PID]          summary per process
+    lsdns -e [-l DUR] [-c NAME] [-p PID]       individual lookups
+    lsdns -w [-c NAME] [-p PID]                live stream of lookups
+    sudo lsdns -n [-c NAME] [-p PID]           live stream WITH real hostnames
+    lsdns [-e] -f FILE                         analyse a saved log / capture
+
+OPTIONS
+    -h        Show this help and exit
+    -V        Show version and exit
+    -e        List individual lookups instead of the per-process summary
+    -w        Watch: stream lookups as they happen (Ctrl-C to stop)
+    -l DUR    How far back to look: 30s, 5m, 2h, 1d  (default: 5m)
+    -c NAME   Only processes whose name contains NAME (case-insensitive)
+    -p PID    Only this process id
+    -n        Packet-capture mode: shows the actual hostnames.  Needs root.
+    -f FILE   Read a saved 'log show' / 'tcpdump -k A' text file instead
+
+OUTPUT
+    Summary:   PID  PROCESS  QUERIES  NAMES  TYPES  TOP NAME
+    Lookups:   TIME  PID  PROCESS  TYPE  NAME
+
+    macOS REDACTS hostnames in its system log, so without root the NAME is
+    shown as #xxxxxx — a stable id: the same id is the same hostname, so you
+    can still see "this app asked for one name 400 times".  Use  sudo lsdns -n
+    to see the real names.
+
+REQUIREMENTS
+    macOS: POSIX sh, awk, sort, and /usr/bin/log (built in).  -n also needs
+    tcpdump (built in) and root.
+
+LIMITS
+    -n attributes each packet to the process that sent it; when that is the
+    system resolver (mDNSResponder) the "effective process" that asked is
+    shown instead, when the kernel provides it.  Encrypted DNS (DoH / DoT /
+    ODoH) is invisible to packet capture.
+    The system log truncates process names to 16 characters (macOS).
+
+EXAMPLES
+    lsdns                     # who resolved what in the last 5 minutes
+    lsdns -l 1h -c chrome     # Chrome's lookups over the last hour
+    lsdns -e -p 1234          # every lookup made by pid 1234
+    lsdns -w                  # watch live
+    sudo lsdns -n             # watch live, with real hostnames
+
+From the minds of IBM Bob & Daneyand...
+EOF
+    exit 0
+}
+
+die() {
+    printf 'lsdns: %s\nTry: lsdns -h\n' "$1" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# argument parsing
+# ---------------------------------------------------------------------------
+EVENTS=''
+WATCH=''
+DURATION='5m'
+CMD_FILTER=''
+PID_FILTER=''
+PACKETS=''
+INPUT_FILE=''
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)    usage ;;
+        -V|--version) printf 'lsdns %s\n' "$VERSION"; exit 0 ;;
+        -e) EVENTS='1'; shift ;;
+        -w) WATCH='1'; shift ;;
+        -n) PACKETS='1'; shift ;;
+        -l) [ $# -ge 2 ] || die "-l requires a duration"; DURATION="$2"; shift 2 ;;
+        -c) [ $# -ge 2 ] || die "-c requires a name"; CMD_FILTER="$2"; shift 2 ;;
+        -p) [ $# -ge 2 ] || die "-p requires a pid"; PID_FILTER="$2"; shift 2 ;;
+        -f) [ $# -ge 2 ] || die "-f requires a file"; INPUT_FILE="$2"; shift 2 ;;
+        --) shift; break ;;
+        -?*) die "unknown option: $1" ;;
+        *)  die "unexpected argument: $1" ;;
+    esac
+done
+[ $# -eq 0 ] || die "unexpected argument: $1"
+
+printf '%s\n' "$DURATION" | grep -Eq '^[0-9]+[smhd]$' \
+    || die "-l expects a duration like 30s, 5m, 2h or 1d"
+if [ -n "$PID_FILTER" ]; then
+    case "$PID_FILTER" in
+        *[!0-9]*) die "-p expects a numeric pid" ;;
+    esac
+fi
+if [ -n "$INPUT_FILE" ]; then
+    [ -r "$INPUT_FILE" ] || die "cannot read file: $INPUT_FILE"
+    [ -z "$WATCH" ] && [ -z "$PACKETS" ] || die "-f cannot be combined with -w or -n"
+fi
+if [ -n "$PACKETS" ]; then
+    [ -z "$WATCH" ] || die "-n already streams live; drop -w"
+    WATCH='1'
+fi
+# a live stream is always a list of lookups
+[ -z "$WATCH" ] || EVENTS='1'
+
+# ---------------------------------------------------------------------------
+# platform / privilege checks
+# ---------------------------------------------------------------------------
+LOG_BIN='/usr/bin/log'
+if [ -z "$INPUT_FILE" ]; then
+    [ "$(uname -s)" = 'Darwin' ] || die "live data sources are macOS-only (use -f FILE elsewhere)"
+    if [ -n "$PACKETS" ]; then
+        [ "$(id -u)" -eq 0 ] || die "-n needs root:  sudo lsdns -n"
+        command -v tcpdump >/dev/null 2>&1 || die "tcpdump not found"
+    else
+        [ -x "$LOG_BIN" ] || die "$LOG_BIN not found"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# sources → normalized TSV:  time TAB pid TAB process TAB type TAB name
+# ---------------------------------------------------------------------------
+
+# mDNSResponder unified-log lines (log show / log stream, --style compact)
+parse_log() {
+    awk '
+    function between(s, startkey, endkey,   i, r, j) {
+        i = index(s, startkey)
+        if (i == 0) return ""
+        r = substr(s, i + length(startkey))
+        j = index(r, endkey)
+        if (j > 0) r = substr(r, 1, j - 1)
+        return r
+    }
+    /client pid: / && (/DNSService[A-Za-z]* START/ || /getaddrinfo start/) {
+        # time: HH:MM:SS from the second field
+        t = substr($2, 1, 8)
+
+        # client pid and process name, e.g.  "client pid: 92399 (cloudd), delegator uuid: ..."
+        i = index($0, "client pid: ")
+        rest = substr($0, i + 12)
+        pid = rest; sub(/[^0-9].*/, "", pid)
+        sub(/^[0-9]+/, "", rest)
+        sub(/\), [a-z ]+:.*$/, ")", rest)
+        sub(/, name hash:.*$/, "", rest)
+        sub(/^ *\(/, "", rest); sub(/\) *$/, "", rest)
+        proc = rest
+
+        if ($0 ~ /getaddrinfo start/) {
+            type = "ADDR"
+            name = between($0, "hostname: ", ", options:")
+        } else {
+            type = between($0, "qtype: ", ",")
+            name = between($0, "qname: ", ", qtype:")
+        }
+
+        # redacted names:  "<private> <dn:AbCdEf>"  →  "#AbCdEf"
+        if (name ~ /<dn:[^>]*>/) {
+            id = between(name, "<dn:", ">")
+            name = "#" id
+        } else if (name ~ /^<private>/) {
+            name = "<private>"
+        }
+        if (type == "") type = "?"
+        if (pid != "" && proc != "") {
+            printf "%s\t%s\t%s\t%s\t%s\n", t, pid, proc, type, name
+            fflush()
+        }
+    }'
+}
+
+# tcpdump -k A lines (Apple tcpdump, pktap metadata)
+parse_pcap() {
+    awk '
+    / q: / { next }
+    {
+        # time
+        t = substr($1, 1, 8)
+
+        # process: "proc NAME:PID"  (not "eproc ...")
+        if (!match($0, /[ (,]proc [^,)]*:[0-9]+/)) next
+        p = substr($0, RSTART + 1, RLENGTH - 1)
+        sub(/^proc /, "", p)
+        k = 0
+        for (i = length(p); i > 0; i--) if (substr(p, i, 1) == ":") { k = i; break }
+        if (k == 0) next
+        proc = substr(p, 1, k - 1); pid = substr(p, k + 1)
+
+        # system resolver sends on behalf of apps: prefer the effective process
+        if (proc == "mDNSResponder" && match($0, /[ (,]eproc [^,)]*:[0-9]+/)) {
+            e = substr($0, RSTART + 1, RLENGTH - 1)
+            sub(/^eproc /, "", e)
+            k = 0
+            for (i = length(e); i > 0; i--) if (substr(e, i, 1) == ":") { k = i; break }
+            if (k > 0 && substr(e, 1, k - 1) != "mDNSResponder") {
+                proc = substr(e, 1, k - 1); pid = substr(e, k + 1)
+            }
+        }
+
+        # query:  "1234+ AAAA? example.com. (29)"
+        if (!match($0, /[0-9]+[-+%*|]* [A-Za-z0-9]+\? [^ ]+ \(/)) next
+        q = substr($0, RSTART, RLENGTH)
+        n = split(q, f, " ")
+        type = f[2]; sub(/\?$/, "", type)
+        name = f[3]; sub(/\.$/, "", name)
+
+        printf "%s\t%s\t%s\t%s\t%s\n", t, pid, proc, type, name
+        fflush()
+    }'
+}
+
+# decide how to parse a saved file
+parse_file() {
+    if grep -q 'client pid: ' "$1" 2>/dev/null; then
+        parse_log < "$1"
+    elif grep -q '[ (,]proc ' "$1" 2>/dev/null; then
+        parse_pcap < "$1"
+    else
+        printf 'lsdns: %s: neither a log show nor a tcpdump -k A capture\n' "$1" >&2
+        exit 1
+    fi
+}
+
+PRED='process == "mDNSResponder" AND eventMessage CONTAINS "client pid"'
+
+collect() {
+    if [ -n "$INPUT_FILE" ]; then
+        parse_file "$INPUT_FILE"
+    elif [ -n "$PACKETS" ]; then
+        tcpdump -l -n -k A -s 0 -i pktap,all 'udp port 53 or tcp port 53' 2>/dev/null | parse_pcap
+    elif [ -n "$WATCH" ]; then
+        "$LOG_BIN" stream --info --debug --style compact --predicate "$PRED" 2>/dev/null | parse_log
+    else
+        "$LOG_BIN" show --last "$DURATION" --info --debug --style compact --predicate "$PRED" 2>/dev/null | parse_log
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# filters (-c / -p) on the normalized stream
+# ---------------------------------------------------------------------------
+filter() {
+    awk -F '\t' -v cf="$CMD_FILTER" -v pf="$PID_FILTER" '
+    {
+        if (pf != "" && $2 != pf) next
+        if (cf != "" && index(tolower($3), tolower(cf)) == 0) next
+        print
+        fflush()
+    }'
+}
+
+# ---------------------------------------------------------------------------
+# rendering
+# ---------------------------------------------------------------------------
+if [ -t 1 ]; then
+    ESC="$(printf '\033')"
+    USE_COLOR='1'
+else
+    ESC=''
+    USE_COLOR=''
+fi
+
+# live: one aligned-ish line per lookup, flushed immediately
+render_stream() {
+    awk -F '\t' -v color="$USE_COLOR" -v esc="$ESC" '
+    BEGIN {
+        if (color != "") { BOLD = esc "[1m"; DIM = esc "[2m"; CYAN = esc "[36m"; R = esc "[0m" }
+        printf "%s%-8s  %-7s  %-24s  %-6s  %s%s\n", BOLD, "TIME", "PID", "PROCESS", "TYPE", "NAME", R
+        fflush()
+    }
+    {
+        p = $3; if (length(p) > 24) p = substr(p, 1, 23) "~"
+        nc = (substr($5, 1, 1) == "#") ? DIM : CYAN
+        printf "%-8s  %-7s  %-24s  %-6s  %s%s%s\n", $1, $2, p, $4, nc, $5, R
+        fflush()
+    }'
+}
+
+# list: collected lookups, oldest first
+render_events() {
+    render_stream
+}
+
+# summary: per pid → queries, distinct names, types, top name
+render_summary() {
+    sort -t '	' -k2,2n -s | awk -F '\t' -v color="$USE_COLOR" -v esc="$ESC" '
+    BEGIN { if (color != "") { BOLD = esc "[1m"; DIM = esc "[2m"; R = esc "[0m" } }
+    {
+        pid = $2
+        if (!(pid in q)) { order[++np] = pid; proc[pid] = $3 }
+        q[pid]++
+        key = pid SUBSEP $5
+        if (!(key in seen)) { seen[key] = 1; names[pid]++ }
+        cnt[key]++
+        if (cnt[key] > topn[pid]) { topn[pid] = cnt[key]; top[pid] = $5 }
+        tkey = pid SUBSEP $4
+        if (!(tkey in tseen)) {
+            tseen[tkey] = 1
+            types[pid] = (pid in types) ? types[pid] "," $4 : $4
+        }
+        if (substr($5, 1, 1) == "#") redacted = 1
+    }
+    END {
+        if (np == 0) { print "lsdns: no DNS lookups found" > "/dev/stderr"; exit }
+        # selection sort by query count, descending (np is small)
+        for (i = 1; i <= np; i++) idx[i] = order[i]
+        for (i = 1; i <= np; i++)
+            for (j = i + 1; j <= np; j++)
+                if (q[idx[j]] > q[idx[i]]) { t = idx[i]; idx[i] = idx[j]; idx[j] = t }
+        w1 = 3; w2 = 7; w3 = 7; w4 = 5; w5 = 5
+        for (i = 1; i <= np; i++) {
+            p = idx[i]
+            if (length(p) > w1) w1 = length(p)
+            pr = proc[p]; if (length(pr) > 24) pr = substr(pr, 1, 23) "~"
+            proc[p] = pr
+            if (length(pr) > w2) w2 = length(pr)
+            if (length(q[p]) > w3) w3 = length(q[p])
+            if (length(names[p]) > w4) w4 = length(names[p])
+            if (length(types[p]) > w5) w5 = length(types[p])
+        }
+        printf "%s%-" w1 "s  %-" w2 "s  %" w3 "s  %" w4 "s  %-" w5 "s  %s%s\n", \
+            BOLD, "PID", "PROCESS", "QUERIES", "NAMES", "TYPES", "TOP NAME", R
+        for (i = 1; i <= np; i++) {
+            p = idx[i]
+            printf "%-" w1 "s  %-" w2 "s  %" w3 "s  %" w4 "s  %-" w5 "s  %s (x%d)\n", \
+                p, proc[p], q[p], names[p], types[p], top[p], topn[p]
+        }
+        if (redacted)
+            printf "%s# macOS redacts hostnames: #id = one hostname.  sudo lsdns -n shows real names.%s\n", \
+                DIM, R > "/dev/stderr"
+    }'
+}
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+if [ -n "$WATCH" ]; then
+    if [ -n "$PACKETS" ]; then
+        printf 'lsdns: capturing DNS on all interfaces (Ctrl-C to stop)…\n' >&2
+    else
+        printf 'lsdns: watching DNS lookups (Ctrl-C to stop)…\n' >&2
+    fi
+    collect | filter | render_stream
+elif [ -n "$EVENTS" ]; then
+    TMP="$(mktemp "${TMPDIR:-/tmp}/lsdns.XXXXXX")"
+    trap 'rm -f "$TMP"' EXIT INT TERM HUP
+    collect | filter > "$TMP"
+    if [ -s "$TMP" ]; then
+        render_events < "$TMP"
+    else
+        printf 'lsdns: no DNS lookups found\n' >&2
+    fi
+else
+    collect | filter | render_summary
+fi

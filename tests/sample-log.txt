@@ -1,0 +1,6 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-04 15:36:57.336 Df mDNSResponder[684:1903] [com.apple.mDNSResponder:Default] [R1] DNSServiceQueryRecord START -- qname: <private> <dn:AAAAAA>, qtype: A, flags: 0x1D000, interface index: 0, client pid: 100 (curl), name hash: <dn:AAAAAA>
+2026-12-04 15:36:57.339 Df mDNSResponder[684:1903] [com.apple.mDNSResponder:Default] [R2] DNSServiceQueryRecord START -- qname: <private> <dn:AAAAAA>, qtype: AAAA, flags: 0x1D000, interface index: 0, client pid: 100 (curl), name hash: <dn:AAAAAA>
+2026-12-04 15:36:58.000 Df mDNSResponder[684:56bb768] [com.apple.mdns:dnssd_server] [R3] getaddrinfo start -- flags: 0xC000D000, ifindex: 0, protocols: 0, hostname: <private> <dn:BBBBBB>, options: 0x0 {}, client pid: 200 (Example App), delegator uuid: 3C0A9E94-F787-3027-BEE4-5FD697189FD6
+2026-12-04 15:36:59.000 Df mDNSResponder[684:56bb768] [com.apple.mdns:dnssd_server] [R4] getaddrinfo start -- flags: 0xC000D000, ifindex: 0, protocols: 0, hostname: <private> <dn:BBBBBB>, options: 0x8 {use-failover}, client pid: 200 (Example App)
+2026-12-04 15:37:00.000 Df mDNSResponder[684:1903] [com.apple.mDNSResponder:Default] [R5] DNSServiceQueryRecord START -- qname: <private> <dn:CCCCCC>, qtype: PTR, flags: 0x1D000, interface index: 0, client pid: 200 (Example App), name hash: <dn:CCCCCC>
